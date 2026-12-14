@@ -1,4 +1,11 @@
-# Release 4.9.19 - (unreleased)
+# Release 4.9.19 - (December 14, 2026)
+ * Restore: a wallet restored with a creation date or a 26-word seed
+   with birthday could miss coins received up to ~12 days after that
+   date. The date was turned into a block height assuming 2-minute
+   blocks; blocks are slower, so scanning started too late (or at the
+   tip for recent dates). The start is now found from real block times.
+   Wallets restored by older versions correct their start and rescan
+   once on startup.
  * Privacy score: a payment you receive inside an aggregate that also
    spends one of your coins now gets that transaction's score, like your
    change and returned covers. 4.9.18 scored it 0. This matches Navio
