@@ -253,7 +253,7 @@ class TestBlsctSyncPrivacy(ElectrumTestCase):
         self.assertEqual(w['ch']['height'], 100)
     async def test_rescan_request_rewinds(self):
         s = _sync()
-        s.wallet.blsct_sync.update(creation_height=50, last_height=900,
+        s.wallet.blsct_sync.update(creation_height=50, creation_resolved=True, last_height=900,
                                    hashes={'900': 'h'}, rescan_requested=True)
         s.network = type('N', (), {'get_server_height': lambda self: 1000,
                                    'get_local_height': lambda self: 1000})()
@@ -293,3 +293,98 @@ class TestPrivacyRuleUpgrade(ElectrumTestCase):
         Blsct_Wallet._upgrade_privacy_rule(w)
         self.assertNotIn('rescan_requested', w.blsct_sync)
         self.assertEqual(w.blsct_sync['privacy_rule'], Blsct_Wallet.PRIVACY_RULE)
+
+
+class TestCreationHeight(ElectrumTestCase):
+    """Restores from a date: the 120 s/block estimate ran days past the
+    chain (real blocks are slower), so coins received soon after the
+    given date were never scanned."""
+
+    GENESIS = 1_000_000
+    REAL_INTERVAL = 130   # slower than constants.net.BLOCK_INTERVAL (120)
+
+    def _sync(self, sync, tip=100_000, missing=()):
+        s = _sync()
+        s.wallet.blsct_sync.update(sync)
+        s._header_ts = lambda h: (None if h in missing or h > tip
+                                  else self.GENESIS + h * self.REAL_INTERVAL)
+        return s
+
+    def setUp(self):
+        super().setUp()
+        from electrum import constants
+        self._saved = constants.net.GENESIS_TIMESTAMP
+        constants.net.GENESIS_TIMESTAMP = self.GENESIS
+
+    def tearDown(self):
+        from electrum import constants
+        constants.net.GENESIS_TIMESTAMP = self._saved
+        super().tearDown()
+
+    def test_height_for_timestamp(self):
+        ts = lambda h: self.GENESIS + h * self.REAL_INTERVAL
+        self.assertEqual(blsct_wallet.height_for_timestamp(ts, ts(50_000), 100_000), 50_000)
+        self.assertEqual(blsct_wallet.height_for_timestamp(ts, ts(50_000) - 1, 100_000), 50_000)
+        self.assertEqual(blsct_wallet.height_for_timestamp(ts, 0, 100_000), 0)
+        self.assertEqual(blsct_wallet.height_for_timestamp(ts, ts(200_000), 100_000), 100_000)
+        self.assertIsNone(blsct_wallet.height_for_timestamp(lambda h: None, 5, 10))
+
+    def test_estimate_overshoots_and_resolution_corrects(self):
+        received_at = 80_000
+        created_ts = self.GENESIS + 79_900 * self.REAL_INTERVAL   # just before
+        est = blsct_wallet.estimate_height_for_timestamp(created_ts)
+        self.assertGreater(est, received_at)    # the bug
+        sync = {}
+        blsct_wallet.set_creation_point(sync, est, created_ts)
+        s = self._sync(sync)
+        s._resolve_creation_height(100_000)
+        start = s.wallet.blsct_sync['creation_height']
+        self.assertLessEqual(start, received_at)
+        self.assertTrue(s.wallet.blsct_sync['rescan_requested'])
+        self.assertTrue(s.wallet.blsct_sync['creation_resolved'])
+
+    def test_legacy_wallet_repaired_once(self):
+        # restored by an older version: only the estimate was kept
+        created_ts = self.GENESIS + 79_900 * self.REAL_INTERVAL
+        est = blsct_wallet.estimate_height_for_timestamp(created_ts)
+        s = self._sync({'creation_height': est, 'last_height': 9999})
+        s._resolve_creation_height(100_000)
+        self.assertLessEqual(s.wallet.blsct_sync['creation_height'], 79_900)
+        self.assertTrue(s.wallet.blsct_sync.pop('rescan_requested'))
+        s._resolve_creation_height(100_000)
+        self.assertNotIn('rescan_requested', s.wallet.blsct_sync)
+
+    def test_estimate_past_tip(self):
+        created_ts = self.GENESIS + 99_000 * self.REAL_INTERVAL
+        est = blsct_wallet.estimate_height_for_timestamp(created_ts)
+        self.assertGreater(est, 100_000)
+        sync = {}
+        blsct_wallet.set_creation_point(sync, est, created_ts)
+        s = self._sync(sync)
+        s._resolve_creation_height(100_000)
+        self.assertLessEqual(s.wallet.blsct_sync['creation_height'], 99_000)
+
+    def test_exact_heights_are_final(self):
+        for h in (0, 50_000):
+            sync = {}
+            blsct_wallet.set_creation_point(sync, h)
+            s = self._sync(sync)
+            s._resolve_creation_height(100_000)
+            self.assertEqual(s.wallet.blsct_sync['creation_height'], h)
+            self.assertNotIn('rescan_requested', s.wallet.blsct_sync)
+
+    def test_missing_headers_retry_later(self):
+        sync = {}
+        blsct_wallet.set_creation_point(sync, 90_000, self.GENESIS + 80_000 * self.REAL_INTERVAL)
+        s = self._sync(sync, missing=set(range(100_001)))
+        s._resolve_creation_height(100_000)
+        self.assertEqual(s.wallet.blsct_sync['creation_height'], 90_000)
+        self.assertNotIn('creation_resolved', s.wallet.blsct_sync)
+
+    def test_never_raises_start(self):
+        sync = {}
+        blsct_wallet.set_creation_point(sync, 100, self.GENESIS + 80_000 * self.REAL_INTERVAL)
+        s = self._sync(sync)
+        s._resolve_creation_height(100_000)
+        self.assertEqual(s.wallet.blsct_sync['creation_height'], 100)
+        self.assertNotIn('rescan_requested', s.wallet.blsct_sync)

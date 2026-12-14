@@ -748,21 +748,27 @@ class NewWalletWizard(KeystoreWizard):
 
         # scan starting point: a brand-new wallet has no history before now,
         # and restores can give a creation date to skip scanning older blocks
+        from .blsct_wallet import (estimate_height_for_timestamp, set_creation_point,
+                                   timestamp_for_date)
         creation_height = 0
+        creation_ts = None
         if data['wallet_type'] == 'blsct':
             network = getattr(self._daemon, 'network', None)
             if network:
                 creation_height = max(0, network.get_local_height() - 100)
         elif data.get('_birthday_ts'):
-            from .blsct_wallet import estimate_height_for_timestamp
-            creation_height = estimate_height_for_timestamp(data['_birthday_ts'])
+            creation_ts = data['_birthday_ts']
         elif data.get('creation_date'):
-            from .blsct_wallet import estimate_height_for_date
-            creation_height = estimate_height_for_date(data['creation_date'])
+            creation_ts = timestamp_for_date(data['creation_date'])
+        if creation_ts:
+            # a first guess; the synchronizer corrects it from header times
+            creation_height = estimate_height_for_timestamp(creation_ts)
         if creation_height:
             # the synchronizer fast-forwards its scan pointer to
             # creation_height - 1 (see BlsctSynchronizer.main)
-            db.put('blsct_sync', {'creation_height': creation_height})
+            sync = {}
+            set_creation_point(sync, creation_height, creation_ts)
+            db.put('blsct_sync', sync)
         db.write()
         return
 

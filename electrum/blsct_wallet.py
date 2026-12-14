@@ -2110,6 +2110,38 @@ class BlsctSynchronizer(NetworkJobOnDefaultServer):
             last -= 1
             self._set_last_synced(last)
 
+    def _header_ts(self, height: int) -> Optional[int]:
+        header = self.network.blockchain().read_header(height)
+        return header['timestamp'] if header else None
+
+    def _resolve_creation_height(self, tip: int) -> None:
+        """Replace a creation height estimated from a date (or a seed
+        birthday) with the one found from header times. The estimate
+        assumed exact BLOCK_INTERVAL blocks and ran days ahead of the
+        chain, so restores skipped coins received shortly after the given
+        date. Wallets restored by older versions only kept the estimate:
+        their creation time is rebuilt from it. Lowers the start and
+        rescans once; never raises it."""
+        sync = self.wallet.blsct_sync
+        if sync.get('creation_resolved'):
+            return
+        height = sync.get('creation_height', 0)
+        ts = sync.get('creation_ts')
+        if ts is None:
+            ts = legacy_creation_ts(height)
+        if height <= 0 or ts is None:
+            sync['creation_resolved'] = True
+            return
+        found = height_for_timestamp(self._header_ts, ts - CREATION_TS_MARGIN, tip)
+        if found is None:
+            return  # headers not there yet; try again next round
+        sync['creation_resolved'] = True
+        if found < height:
+            self.logger.info(f'creation height {height} is past the chain at the '
+                             f'creation time; scanning from {found}')
+            sync['creation_height'] = found
+            sync['rescan_requested'] = True
+
     async def main(self):
         wallet = self.wallet
         start = wallet.blsct_sync.get('creation_height', 0)
@@ -2132,6 +2164,7 @@ class BlsctSynchronizer(NetworkJobOnDefaultServer):
         tip = min(server_height, local_height) if server_height else local_height
         if tip <= 0:
             return
+        self._resolve_creation_height(tip)
         if wallet.blsct_sync.pop('rescan_requested', None):
             start = wallet.blsct_sync.get('creation_height', 0)
             self.logger.info(f'rescan requested: rewinding to {start}')
@@ -2416,9 +2449,67 @@ def create_new_blsct_wallet(*, path, config, password=None, encrypt_file=True,
                                 passphrase=passphrase)
 
 
-def estimate_height_for_timestamp(ts: int, margin: int = 24 * 3600) -> int:
+# scanning starts this long before a wallet's creation time (clock skew,
+# a creation date given as a day)
+CREATION_TS_MARGIN = 24 * 3600
+
+
+def height_for_timestamp(header_ts, target_ts: int, tip: int) -> Optional[int]:
+    """Lowest height in [0, tip] whose header time is >= target_ts, by
+    binary search over real header timestamps (header_ts(height) -> int or
+    None). None if a header is missing."""
+    lo, hi = 0, tip
+    while lo < hi:
+        mid = (lo + hi) // 2
+        t = header_ts(mid)
+        if t is None:
+            return None
+        if t < target_ts:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo
+
+
+def legacy_creation_ts(creation_height: int) -> Optional[int]:
+    """The time an older version turned into `creation_height` with
+    estimate_height_for_timestamp (inverse of it, margin included)."""
+    from . import constants
+    genesis_ts = constants.net.GENESIS_TIMESTAMP
+    if not genesis_ts or creation_height <= 0:
+        return None
+    return genesis_ts + creation_height * constants.net.BLOCK_INTERVAL + CREATION_TS_MARGIN
+
+
+def timestamp_for_date(date_str: str) -> Optional[int]:
+    import datetime
+    try:
+        d = datetime.datetime.strptime(date_str.strip(), '%Y-%m-%d')
+    except Exception:
+        return None
+    return int(d.replace(tzinfo=datetime.timezone.utc).timestamp())
+
+
+def set_creation_point(sync, creation_height: int,
+                       creation_ts: Optional[int] = None) -> None:
+    """Record where scanning starts. A height estimated from a time keeps
+    that time, for the synchronizer to correct from header times; any other
+    height (0, an exact height, a new wallet's tip) is final."""
+    sync['creation_height'] = creation_height
+    if creation_ts:
+        sync['creation_ts'] = int(creation_ts)
+    else:
+        sync['creation_resolved'] = True
+
+
+def estimate_height_for_timestamp(ts: int, margin: int = CREATION_TS_MARGIN) -> int:
     """Chain height at a unix timestamp minus a safety margin; 0 if
-    pre-genesis or the network has no genesis timestamp configured."""
+    pre-genesis or the network has no genesis timestamp configured.
+
+    Only a first guess: blocks come slower than BLOCK_INTERVAL, so this
+    lands past the real height (by ~7% of the chain's age). The
+    synchronizer replaces it with the height found from header times,
+    see BlsctSynchronizer._resolve_creation_height."""
     from . import constants
     genesis_ts = constants.net.GENESIS_TIMESTAMP
     if not genesis_ts or ts <= genesis_ts:
@@ -2430,18 +2521,10 @@ def estimate_height_for_date(date_str: str) -> int:
     """Estimate the chain height at a 'YYYY-MM-DD' date, with a one-day
     safety margin, for use as a scan starting point. Returns 0 on any
     parse problem or pre-genesis date."""
-    from . import constants
-    import datetime
-    try:
-        d = datetime.datetime.strptime(date_str.strip(), '%Y-%m-%d')
-        ts = d.replace(tzinfo=datetime.timezone.utc).timestamp()
-    except Exception:
+    ts = timestamp_for_date(date_str)
+    if ts is None:
         return 0
-    genesis_ts = constants.net.GENESIS_TIMESTAMP
-    if not genesis_ts or ts <= genesis_ts:
-        return 0
-    margin = 24 * 3600
-    return max(0, int((ts - genesis_ts - margin) // constants.net.BLOCK_INTERVAL))
+    return estimate_height_for_timestamp(ts)
 
 
 def split_blsct_view_key_str(text: str):
@@ -2494,11 +2577,14 @@ def restore_blsct_wallet_from_text(text: str, *, path, config, password=None,
         from .navio_blsct import parse_birthday_mnemonic
         _base, entropy, birthday = parse_birthday_mnemonic(text)
         seed_hex = entropy.hex()
+        creation_ts = None
         if birthday and not creation_height:
             creation_height = estimate_height_for_timestamp(birthday)
+            creation_ts = birthday
         return _create_blsct_wallet(seed_hex, path=path, config=config,
                                     password=password, encrypt_file=encrypt_file,
                                     creation_height=creation_height,
+                                    creation_ts=creation_ts,
                                     passphrase=passphrase, mnemonic_text=text)
     return _create_blsct_wallet(seed_hex, path=path, config=config,
                                 password=password, encrypt_file=encrypt_file,
@@ -2507,7 +2593,8 @@ def restore_blsct_wallet_from_text(text: str, *, path, config, password=None,
 
 
 def _create_blsct_watch_wallet(view_key_hex, spend_pub_hex, *, path, config,
-                               password, encrypt_file, creation_height) -> dict:
+                               password, encrypt_file, creation_height,
+                               creation_ts: Optional[int] = None) -> dict:
     from .storage import WalletStorage, StorageEncryptionVersion
     from .wallet_db import WalletDB
     from .wallet import Wallet
@@ -2522,7 +2609,7 @@ def _create_blsct_watch_wallet(view_key_hex, spend_pub_hex, *, path, config,
     db.put('wallet_type', 'blsct')
     db.set_keystore_encryption(False)
     wallet = Wallet(db, config=config)
-    wallet.blsct_sync['creation_height'] = creation_height
+    set_creation_point(wallet.blsct_sync, creation_height, creation_ts)
     wallet.save_db()
     return {'wallet': wallet, 'watching_only': True,
             'msg': 'Watch-only BLSCT wallet created. It can see balances and '
@@ -2531,6 +2618,7 @@ def _create_blsct_watch_wallet(view_key_hex, spend_pub_hex, *, path, config,
 
 def _create_blsct_wallet(seed_hex, *, path, config, password, encrypt_file,
                          creation_height, passphrase: str = '',
+                         creation_ts: Optional[int] = None,
                          mnemonic_text: str = None):
     from .storage import WalletStorage, StorageEncryptionVersion
     from .wallet_db import WalletDB
@@ -2551,7 +2639,7 @@ def _create_blsct_wallet(seed_hex, *, path, config, password, encrypt_file,
     db.put('wallet_type', 'blsct')
     db.set_keystore_encryption(bool(password))
     wallet = Wallet(db, config=config)
-    wallet.blsct_sync['creation_height'] = creation_height
+    set_creation_point(wallet.blsct_sync, creation_height, creation_ts)
     wallet.save_db()
     mnemonic = bip39_entropy_to_mnemonic(bytes.fromhex(seed_hex))
     return {'seed': mnemonic, 'wallet': wallet,
